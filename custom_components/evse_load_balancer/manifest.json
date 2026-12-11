@@ -7,7 +7,8 @@
     "dsmr",
     "mqtt",
     "zigbee2mqtt",
-    "esphome"
+    "esphome",
+    "webasto_unite_modbus"
   ],
   "codeowners": [
     "@dirkgroenen"
@@ -18,5 +19,5 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/dirkgroenen/hass-evse-load-balancer/issues",
   "requirements": [],
-  "version": "1.0.9"
+  "version": "1.0.10"
 }

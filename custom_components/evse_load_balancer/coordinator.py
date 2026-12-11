@@ -1,6 +1,7 @@
 """Main coordinator for load balacer."""
 
 import logging
+from collections.abc import Awaitable
 from datetime import datetime, timedelta  # Ensure datetime is imported
 from functools import cached_property
 from math import floor
@@ -47,6 +48,7 @@ class EVSELoadBalancerCoordinator:
     _last_check_timestamp: datetime | None = None
     _last_charger_update_time: int | None = None
     _last_decrease_time: int | None = None
+    _meter_unavailable: bool = False
 
     def __init__(
         self,
@@ -170,13 +172,19 @@ class EVSELoadBalancerCoordinator:
         for phase_obj in self._available_phases:
             current = self.get_available_current_for_phase(phase_obj)
             if current is None:
-                _LOGGER.error(
-                    "Available current for phase '%s' is None."
-                    "Cannot proceed with balancing cycle.",
-                    phase_obj.value,
-                )
+                # Runs every second: report the change of state only
+                if not self._meter_unavailable:
+                    self._meter_unavailable = True
+                    _LOGGER.warning(
+                        "Available current for phase '%s' is unknown. "
+                        "Load balancing is paused until the meter reports again.",
+                        phase_obj.value,
+                    )
                 return None
             available_currents[phase_obj] = current
+        if self._meter_unavailable:
+            self._meter_unavailable = False
+            _LOGGER.info("Meter reports again. Load balancing resumed.")
         return available_currents
 
     @cached_property
@@ -207,7 +215,6 @@ class EVSELoadBalancerCoordinator:
         self._async_update_sensors()
 
         if available_currents is None:
-            _LOGGER.warning("Available current unknown. Cannot adjust limit.")
             return
 
         # Run the actual charger update
@@ -246,13 +253,14 @@ class EVSELoadBalancerCoordinator:
             )
             if is_decrease:
                 self._last_decrease_time = now.timestamp()
-            self._update_charger_settings(
-                new_limits=allocation_result, timestamp=now.timestamp()
-            )
+            # Record first: a failed write reverts this record
             self._power_allocator.update_applied_current(
                 charger_id=self._charger.id,
                 applied_current=allocation_result,
                 timestamp=now.timestamp(),
+            )
+            self._update_charger_settings(
+                new_limits=allocation_result, timestamp=now.timestamp()
             )
 
     def _async_update_sensors(self) -> None:
@@ -281,8 +289,22 @@ class EVSELoadBalancerCoordinator:
             self.config_entry, of.OPTION_CHARGE_LIMIT_HYSTERESIS
         )
 
-        # Allow immediate decreases for safety (overcurrent protection)
+        # Allow immediate decreases for safety (overcurrent protection).
+        # A following decrease waits until the meter can show the effect of
+        # the previous one. Otherwise the same deficit is cut again every
+        # cycle and the limit drops to the minimum within seconds.
         if any(new_settings[p] < current_limits[p] for p in new_settings):
+            if (
+                self._last_decrease_time is not None
+                and timestamp - self._last_decrease_time <= MIN_CHARGER_UPDATE_DELAY
+            ):
+                _LOGGER.debug(
+                    "Previous decrease has not settled yet. "
+                    "Last decrease: %s, current time: %s",
+                    self._last_decrease_time,
+                    timestamp,
+                )
+                return False
             _LOGGER.debug(
                 "New charger settings are lower, apply immediately for safety. "
                 "Current settings: %s, new settings: %s",
@@ -333,7 +355,21 @@ class EVSELoadBalancerCoordinator:
         _LOGGER.debug("New charger settings: %s", new_limits)
         self._last_charger_update_time = timestamp
         self._emit_charger_event(EVENT_ACTION_NEW_CHARGER_LIMITS, new_limits)
-        self.hass.async_create_task(self._charger.set_current_limit(new_limits))
+        self.hass.async_create_task(
+            self._async_apply_charger_limit(
+                self._charger.set_current_limit(new_limits), new_limits
+            )
+        )
+
+    async def _async_apply_charger_limit(
+        self, write: Awaitable[None], new_limits: dict[Phase, int]
+    ) -> None:
+        """Await the write to the charger. Revert the record when it fails."""
+        try:
+            await write
+        except Exception:
+            _LOGGER.exception("Could not set charger limit to %s", new_limits)
+            self._power_allocator.revert_applied_current(self._charger.id)
 
     def _emit_charger_event(self, action: str, new_limits: dict[Phase, int]) -> None:
         """Emit an event to Home Assistant's device event log."""

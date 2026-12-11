@@ -13,6 +13,13 @@ from .charger import Charger, PhaseMode
 
 _LOGGER = logging.getLogger(__name__)
 
+# The charger does not accept a limit below 6 A (IEC 61851 minimum). It
+# reports 6 A when a lower value is written.
+WEBASTO_UNITE_FALLBACK_MIN_CURRENT = 6
+
+# Entity states which carry no charger status.
+_NO_STATUS_STATES = ("unknown", "unavailable")
+
 
 class WebastoUniteEntityMap:
     """
@@ -25,6 +32,7 @@ class WebastoUniteEntityMap:
     Status = "charge_point_state"
     DynamicChargerLimit = "charging_current_limit"
     MaxChargerLimit = "evse_max_current"
+    MinChargerLimit = "evse_min_current"
 
 
 class WebastoUniteStatusMap:
@@ -88,7 +96,7 @@ class WebastoUniteCharger(HaDevice, Charger):
             WebastoUniteEntityMap.DynamicChargerLimit
         )
 
-        value = min(limit.values())
+        value = min(self.clamp_current_limit(limit).values())
 
         # Call the Home Assistant number.set_value service
         await self.hass.services.async_call(
@@ -100,6 +108,30 @@ class WebastoUniteCharger(HaDevice, Charger):
             },
             blocking=True,
         )
+
+    def clamp_current_limit(self, limit: dict[Phase, int]) -> dict[Phase, int]:
+        """
+        Clamp a limit to the range between EVSE minimum and maximum current.
+
+        The charger reports its minimum (6 A) after a lower value is written.
+        Without the clamp the allocator reads a different value than it
+        wrote and treats this as a manual override.
+        """
+        lower = (
+            self._get_amps_by_key(WebastoUniteEntityMap.MinChargerLimit)
+            or WEBASTO_UNITE_FALLBACK_MIN_CURRENT
+        )
+        upper = self._get_amps_by_key(WebastoUniteEntityMap.MaxChargerLimit)
+        if upper is None or upper < lower:
+            return {phase: max(lower, value) for phase, value in limit.items()}
+        return {phase: max(lower, min(upper, value)) for phase, value in limit.items()}
+
+    def _get_amps_by_key(self, entity_key: str) -> int | None:
+        """Read an entity state as whole amps. Return None when not available."""
+        try:
+            return int(float(self._get_entity_state_by_key(entity_key)))
+        except (ValueError, TypeError):
+            return None
 
     def get_current_limit(self) -> dict[Phase, int] | None:
         """Get the current limit of the charger in amps."""
@@ -179,6 +211,8 @@ class WebastoUniteCharger(HaDevice, Charger):
             pass
 
         key = str(state).strip().lower()
+        if key in _NO_STATUS_STATES:
+            return None
         code = self._CHARGE_POINT_STATE_STRING_MAP.get(key)
         if code is not None:
             _LOGGER.debug(

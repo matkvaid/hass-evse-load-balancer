@@ -34,7 +34,11 @@ class ChargerState:
         if current_limits:
             self.requested_current = dict(current_limits)
             self.last_applied_current = dict(current_limits)
-            self._active_session = self.charger.can_charge()
+            # The limit found at startup can be one which the balancer
+            # reduced before a restart. Treat a running session as a new
+            # session, so the first cycle resets the request to the charger
+            # maximum and a reduced limit can recover.
+            self._active_session = False
             _LOGGER.info("Charger initialized with limits: %s", current_limits)
             self.initialized = True
             return True
@@ -181,12 +185,15 @@ class PowerAllocator:
 
         # Create result dictionary for chargers that need updating
         result = {}
-        for charger_id, new_limits in allocated_currents.items():
+        for charger_id, allocated_limits in allocated_currents.items():
             state = self._chargers[charger_id]
             current_setting = state.get_current_limit()
 
             if not current_setting:
                 continue
+
+            # Use the value the charger will report after the update
+            new_limits = state.charger.clamp_current_limit(allocated_limits)
 
             # Check if update is needed
             has_changes = False
@@ -218,6 +225,22 @@ class PowerAllocator:
         state.last_update_time = timestamp
         _LOGGER.debug(
             "Updated applied current for charger %s: %s", charger_id, applied_current
+        )
+
+    def revert_applied_current(self, charger_id: str) -> None:
+        """Drop the record of an applied limit which the charger did not accept."""
+        state = self._chargers.get(charger_id)
+        if state is None:
+            return
+
+        current_limits = state.charger.get_current_limit()
+        if current_limits:
+            state.last_applied_current = dict(current_limits)
+        state.last_update_time = 0
+        _LOGGER.debug(
+            "Reverted applied current for charger %s to %s",
+            charger_id,
+            state.last_applied_current,
         )
 
     def _allocate_current(

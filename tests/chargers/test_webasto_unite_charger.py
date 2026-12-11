@@ -59,7 +59,7 @@ def webasto_unite_charger(mock_hass, mock_config_entry, mock_device_entry):
             device_entry=mock_device_entry,
         )
         # Mock the _get_entity_state_by_key method
-        charger._get_entity_state_by_key = MagicMock()
+        charger._get_entity_state_by_key = MagicMock(return_value=None)
         # Mock the _get_entity_id_by_key method
         charger._get_entity_id_by_key = MagicMock(
             return_value="number.webasto_charging_current_limit"
@@ -80,6 +80,63 @@ def test_is_charger_device_false():
     assert WebastoUniteCharger.is_charger_device(device_entry) is False
 
 
+def _set_limit_range(charger, minimum, maximum):
+    """Mock the EVSE minimum and maximum current sensors."""
+    states = {
+        WebastoUniteEntityMap.MinChargerLimit: minimum,
+        WebastoUniteEntityMap.MaxChargerLimit: maximum,
+    }
+    charger._get_entity_state_by_key.side_effect = states.get
+
+
+@pytest.mark.parametrize(
+    ("requested", "written"),
+    [(0, 6), (4, 6), (6, 6), (9, 9), (13, 13), (20, 13)],
+)
+async def test_set_current_limit_clamped(
+    webasto_unite_charger, mock_hass, requested, written
+):
+    """The charger accepts 6 A up to its maximum. Other values are clamped."""
+    _set_limit_range(webasto_unite_charger, minimum="6.0", maximum="13.0")
+
+    await webasto_unite_charger.set_current_limit(dict.fromkeys(Phase, requested))
+
+    assert mock_hass.services.async_call.call_args.kwargs["service_data"]["value"] == (
+        written
+    )
+
+
+def test_clamp_current_limit(webasto_unite_charger):
+    """Clamp each phase between EVSE minimum and maximum current."""
+    _set_limit_range(webasto_unite_charger, minimum="6.0", maximum="13.0")
+
+    result = webasto_unite_charger.clamp_current_limit(
+        {Phase.L1: 0, Phase.L2: 9, Phase.L3: 32}
+    )
+    assert result == {Phase.L1: 6, Phase.L2: 9, Phase.L3: 13}
+
+
+@pytest.mark.parametrize("state", [None, "unknown", "unavailable"])
+def test_clamp_current_limit_range_missing(webasto_unite_charger, state):
+    """Use 6 A as minimum and no maximum when the sensors have no value."""
+    _set_limit_range(webasto_unite_charger, minimum=state, maximum=state)
+
+    result = webasto_unite_charger.clamp_current_limit(
+        {Phase.L1: 0, Phase.L2: 9, Phase.L3: 32}
+    )
+    assert result == {Phase.L1: 6, Phase.L2: 9, Phase.L3: 32}
+
+
+@pytest.mark.parametrize("state", ["unknown", "unavailable"])
+def test_get_status_no_value(webasto_unite_charger, state, caplog):
+    """A status sensor without a value is no status and logs no warning."""
+    webasto_unite_charger._get_entity_state_by_key.return_value = state
+
+    assert webasto_unite_charger._get_status() is None
+    assert webasto_unite_charger.can_charge() is False
+    assert "Could not parse" not in caplog.text
+
+
 async def test_set_current_limit(webasto_unite_charger, mock_hass):
     """Test setting current limits on the Webasto Unite charger."""
     # Setup test data
@@ -88,6 +145,8 @@ async def test_set_current_limit(webasto_unite_charger, mock_hass):
         Phase.L2: 14,
         Phase.L3: 15,
     }
+
+    _set_limit_range(webasto_unite_charger, minimum="6.0", maximum="32.0")
 
     # Call the method
     await webasto_unite_charger.set_current_limit(test_limits)
