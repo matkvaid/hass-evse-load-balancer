@@ -111,9 +111,15 @@ class EVSELoadBalancerCoordinator:
     def _device(self) -> dr.DeviceEntry:
         """Get the device entry for the coordinator."""
         device_registry = dr.async_get(self.hass)
-        device = device_registry.async_get_device(
-            identifiers={(DOMAIN, self.config_entry.entry_id)}
-        )
+        identifier = (DOMAIN, self.config_entry.entry_id)
+        # async_get_device stops working in Home Assistant 2027.8. Older
+        # versions do not have its replacement.
+        if hasattr(device_registry, "async_get_device_by_identifier"):
+            device = device_registry.async_get_device_by_identifier(
+                identifier, self.config_entry.entry_id
+            )
+        else:
+            device = device_registry.async_get_device(identifiers={identifier})
         if device is None:
             msg = (
                 "Device entry for EVSE Load Balancer not found. "
