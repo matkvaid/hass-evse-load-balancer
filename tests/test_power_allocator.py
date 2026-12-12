@@ -468,6 +468,8 @@ def test_single_phase_manual_override_detection(power_allocator: PowerAllocator)
     charger = MockCharger(initial_current=16, charger_id="charger1")
     charger.set_can_charge(True)
     power_allocator.add_charger_and_initialize(charger)
+    # First cycle after startup: a running session counts as a new session
+    power_allocator._chargers["charger1"].detect_manual_override()
 
     # Apply some limits through the allocator
     power_allocator.update_applied_current(
@@ -513,9 +515,11 @@ def test_manual_override_does_not_corrupt_requested_current_on_slow_charger_resp
     """
     import time as time_mod
 
-    charger = MockCharger(initial_current=32, charger_id="charger1")
+    charger = MockCharger(initial_current=32, max_current=32, charger_id="charger1")
     charger.set_can_charge(True)
     power_allocator.add_charger_and_initialize(charger)
+    # First cycle after startup: a running session counts as a new session
+    power_allocator._chargers["charger1"].detect_manual_override()
 
     # Verify initial state
     state = power_allocator._chargers["charger1"]
@@ -560,9 +564,11 @@ def test_manual_override_detected_when_user_sets_different_value(power_allocator
     """
     import time as time_mod
 
-    charger = MockCharger(initial_current=32, charger_id="charger1")
+    charger = MockCharger(initial_current=32, max_current=32, charger_id="charger1")
     charger.set_can_charge(True)
     power_allocator.add_charger_and_initialize(charger)
+    # First cycle after startup: a running session counts as a new session
+    power_allocator._chargers["charger1"].detect_manual_override()
 
     state = power_allocator._chargers["charger1"]
 
@@ -580,3 +586,85 @@ def test_manual_override_detected_when_user_sets_different_value(power_allocator
     # This IS a genuine override – requested_current must be updated to 20A
     assert state.manual_override_detected is True
     assert state.requested_current == {Phase.L1: 20, Phase.L2: 20, Phase.L3: 20}
+
+
+def test_startup_with_reduced_limit_requests_charger_maximum(power_allocator: PowerAllocator):
+    """
+    A limit which was reduced before a restart must recover after the restart.
+
+    Scenario: the balancer reduced the charger to 6A, then Home Assistant
+    restarted while the car stayed connected. The limit found at startup (6A)
+    must not become the requested current for the rest of the session.
+    """
+    charger = MockCharger(initial_current=6, max_current=13, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger(charger)
+
+    result = power_allocator.update_allocation(dict.fromkeys(Phase, 13))
+
+    state = power_allocator._chargers["charger1"]
+    assert state.requested_current == dict.fromkeys(Phase, 13)
+    assert result == {"charger1": dict.fromkeys(Phase, 13)}
+
+
+class _ClampingCharger(MockCharger):
+    """Charger which reports 6A when a lower limit is written."""
+
+    def clamp_current_limit(self, limit):
+        return {phase: max(6, value) for phase, value in limit.items()}
+
+    async def set_current_limit(self, limit):
+        await super().set_current_limit(self.clamp_current_limit(limit))
+
+
+async def test_charger_minimum_is_not_a_manual_override(power_allocator: PowerAllocator):
+    """
+    A cut below the charger minimum must not end as a manual override.
+
+    Scenario: the deficit asks for less than the charger accepts. The charger
+    then reports its minimum (6A). Before the fix the allocator recorded the
+    lower value, read 6A back and stored 6A as the requested current. The
+    limit then stayed at 6A for the rest of the session.
+    """
+    charger = _ClampingCharger(initial_current=13, max_current=13, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger(charger)
+    power_allocator.update_allocation(dict.fromkeys(Phase, 0))
+    state = power_allocator._chargers["charger1"]
+
+    # Deficit of 10A: 13A - 10A = 3A, which the charger clamps to 6A
+    result = power_allocator.update_allocation(dict.fromkeys(Phase, -10))
+    assert result == {"charger1": dict.fromkeys(Phase, 6)}
+    await charger.set_current_limit(result["charger1"])
+    power_allocator.update_applied_current(
+        "charger1", result["charger1"], timestamp=int(time()) - 30
+    )
+
+    # Deficit persists: the charger is at its minimum, nothing to update
+    assert power_allocator.update_allocation(dict.fromkeys(Phase, -10)) == {}
+    assert state.manual_override_detected is False
+    assert state.requested_current == dict.fromkeys(Phase, 13)
+
+    # Capacity returns: back to the maximum
+    result = power_allocator.update_allocation(dict.fromkeys(Phase, 13))
+    assert result == {"charger1": dict.fromkeys(Phase, 13)}
+
+
+def test_revert_applied_current(power_allocator: PowerAllocator):
+    """A failed write must not leave a record which looks like a manual override."""
+    charger = MockCharger(initial_current=13, max_current=13, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger(charger)
+    power_allocator.update_allocation(dict.fromkeys(Phase, 0))
+    state = power_allocator._chargers["charger1"]
+
+    # The balancer records 9A but the write fails: the charger stays at 13A
+    power_allocator.update_applied_current(
+        "charger1", dict.fromkeys(Phase, 9), timestamp=int(time()) - 30
+    )
+    power_allocator.revert_applied_current("charger1")
+
+    assert state.last_applied_current == dict.fromkeys(Phase, 13)
+    state.detect_manual_override()
+    assert state.manual_override_detected is False
+    assert state.requested_current == dict.fromkeys(Phase, 13)

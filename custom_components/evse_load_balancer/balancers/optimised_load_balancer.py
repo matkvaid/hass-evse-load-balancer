@@ -74,6 +74,7 @@ class PhaseMonitor:
 
         self._last_compute: int | None = None
         self._cumulative_trip_risk = 0.0
+        self._tripped = False
 
     def update(self, avail: float, now: int) -> float:
         """Update the current availability and compute the new limit."""
@@ -81,16 +82,26 @@ class PhaseMonitor:
 
         if avail < 0:
             if self._overcurrent_mode == OvercurrentMode.OPTIMISED:
-                risk_increase = self._calculate_trip_risk(avail) * elapsed
-                self._cumulative_trip_risk += risk_increase
+                if not self._tripped:
+                    risk_increase = self._calculate_trip_risk(avail) * elapsed
+                    self._cumulative_trip_risk += risk_increase
 
-                if self._cumulative_trip_risk >= self._trip_risk_threshold:
-                    self._cumulative_trip_risk = 0.0
-                    self.phase_limit = avail
+                    if self._cumulative_trip_risk >= self._trip_risk_threshold:
+                        self._cumulative_trip_risk = 0.0
+                        self._tripped = True
+
+                # Tolerated overcurrent: hold. Do not cut yet and do not hand
+                # out the availability measured before the overcurrent.
+                # After the risk threshold: emit the measured deficit until
+                # the overcurrent is gone, never a value from an older cycle.
+                self.phase_limit = avail if self._tripped else 0
             else:
+                # Conservative mode: emit the measured deficit immediately
+                # so the PowerAllocator distributes the cut.
                 self._cumulative_trip_risk = 0.0
-                self.phase_limit = max(0, self.phase_limit + avail)
+                self.phase_limit = avail
         else:
+            self._tripped = False
             risk_decay = self._risk_decay_per_second * elapsed
             self._cumulative_trip_risk = max(
                 0.0, self._cumulative_trip_risk - risk_decay

@@ -1039,8 +1039,10 @@ def test_timing_prevents_rapid_increases_but_allows_decreases(coordinator_single
     coordinator_single_phase._power_allocator.update_allocation.reset_mock()
     coordinator_single_phase._charger.set_current_limit.reset_mock()
 
-    # Setup: Very recent charger update (within MIN_CHARGER_UPDATE_DELAY)
+    # Setup: Very recent charger update (within MIN_CHARGER_UPDATE_DELAY),
+    # which was an increase. The last decrease is older than the delay.
     coordinator_single_phase._last_charger_update_time = base_time - 10
+    coordinator_single_phase._last_decrease_time = base_time - 40
 
     # === Test 3: Decrease within MIN_CHARGER_UPDATE_DELAY must NOT be blocked ===
     # This is the core bug: available current is -2A but charger limit is not lowered
@@ -1105,3 +1107,67 @@ def test_increase_hysteresis_not_reset_by_subsequent_increases(coordinator_singl
         "since the last decrease. The hysteresis timer was incorrectly reset by "
         "the first increase."
     )
+
+
+def test_consecutive_decrease_waits_for_previous_decrease_to_settle(coordinator_single_phase):
+    """
+    A decrease directly after a decrease must wait for MIN_CHARGER_UPDATE_DELAY.
+
+    The meter needs time to show the effect of a cut. Without the wait the
+    same deficit is cut again every second and the limit drops to the
+    charger minimum within seconds.
+    """
+    now = datetime.now()
+    coordinator_single_phase._last_charger_update_time = None
+    coordinator_single_phase._last_decrease_time = None
+    coordinator_single_phase._charger.set_current_limits(dict.fromkeys(Phase, 13))
+    coordinator_single_phase._balancer_algo.compute_availability.return_value = {Phase.L1: -2}
+
+    # First decrease: immediate
+    coordinator_single_phase._power_allocator.update_allocation.return_value = {
+        coordinator_single_phase._charger.id: {Phase.L1: 11}
+    }
+    coordinator_single_phase._execute_update_cycle(now)
+    assert coordinator_single_phase._charger.set_current_limit.call_count == 1
+
+    # Same deficit one second later: blocked
+    coordinator_single_phase._charger.set_current_limits(dict.fromkeys(Phase, 11))
+    coordinator_single_phase._power_allocator.update_allocation.return_value = {
+        coordinator_single_phase._charger.id: {Phase.L1: 9}
+    }
+    coordinator_single_phase._execute_update_cycle(now + timedelta(seconds=1))
+    assert coordinator_single_phase._charger.set_current_limit.call_count == 1
+
+    # Deficit still present after the delay: next decrease is applied
+    coordinator_single_phase._execute_update_cycle(
+        now + timedelta(seconds=MIN_CHARGER_UPDATE_DELAY + 1)
+    )
+    assert coordinator_single_phase._charger.set_current_limit.call_count == 2
+    coordinator_single_phase._charger.set_current_limit.assert_called_with({Phase.L1: 9})
+
+
+async def test_failed_charger_write_reverts_applied_record(coordinator_single_phase):
+    """A write which the charger rejects must revert the allocator record."""
+
+    async def failing_write():
+        msg = "write failed"
+        raise RuntimeError(msg)
+
+    await coordinator_single_phase._async_apply_charger_limit(
+        failing_write(), {Phase.L1: 9}
+    )
+
+    coordinator_single_phase._power_allocator.revert_applied_current.assert_called_once_with(
+        coordinator_single_phase._charger.id
+    )
+
+
+def test_meter_unavailable_is_logged_once(coordinator_single_phase, caplog):
+    """The cycle runs every second: report a missing meter value once."""
+    coordinator_single_phase._meter.get_active_phase_current.side_effect = lambda phase: None
+
+    for _ in range(5):
+        coordinator_single_phase._execute_update_cycle(datetime.now())
+
+    assert caplog.text.count("is unknown") == 1
+    assert coordinator_single_phase._power_allocator.update_allocation.call_count == 0

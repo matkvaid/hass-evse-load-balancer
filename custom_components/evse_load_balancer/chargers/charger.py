@@ -72,6 +72,16 @@ class Charger(ABC):
     async def set_current_limit(self, limit: dict[Phase, int]) -> None:
         """Set the charger limit in amps."""
 
+    def clamp_current_limit(self, limit: dict[Phase, int]) -> dict[Phase, int]:
+        """
+        Clamp a limit to the range the charger accepts.
+
+        Override this for chargers which adjust or reject values outside
+        their range. The allocator records the clamped value, so the value
+        it expects to read back equals the value the charger reports.
+        """
+        return limit
+
     @abstractmethod
     def get_current_limit(self) -> dict[Phase, int] | None:
         """

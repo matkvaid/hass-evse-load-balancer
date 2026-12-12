@@ -38,9 +38,33 @@ def test_negative_available_current_within_risk_boundary():
     # Calculation:
     # overcurrent_percentage = abs(-5)/32 ~ 0.15625 => risk increase rate = 60/30 = 2.
     # risk_increase = 2 * (5) = 10, which is less than trip_risk_threshold (60).
-    # Therefore, the returned available current should be -5.
+    # The overcurrent is tolerated: hold. No cut (negative) and no stale
+    # availability from before the overcurrent (positive).
     for phase in Phase:
-        assert computed_availability[phase] == 5
+        assert computed_availability[phase] == 0
+
+
+def test_optimised_mode_emits_measured_deficit_after_trip():
+    """After the risk threshold the measured deficit is emitted, not an old one."""
+    lb = OptimisedLoadBalancer(max_limits=dict.fromkeys(Phase, 25))
+    lb.compute_availability(dict.fromkeys(Phase, 10), 0)
+    tripped = lb.compute_availability(dict.fromkeys(Phase, -5), 100)
+    smaller = lb.compute_availability(dict.fromkeys(Phase, -1), 101)
+    for phase in Phase:
+        assert tripped[phase] == -5
+        assert smaller[phase] == -1
+
+
+def test_optimised_mode_holds_again_after_recovery():
+    """A new overcurrent after a recovery is tolerated again until the threshold."""
+    lb = OptimisedLoadBalancer(max_limits=dict.fromkeys(Phase, 25))
+    lb.compute_availability(dict.fromkeys(Phase, 10), 0)
+    lb.compute_availability(dict.fromkeys(Phase, -5), 100)
+    recovered = lb.compute_availability(dict.fromkeys(Phase, 4), 101)
+    held = lb.compute_availability(dict.fromkeys(Phase, -5), 102)
+    for phase in Phase:
+        assert recovered[phase] == 4
+        assert held[phase] == 0
 
 
 def test_stable_recovery_triggers_increase():
@@ -87,12 +111,13 @@ def test_conservative_mode_immediate_reduction():
     limits_one = lb.compute_availability(available_currents_one, 0)
     limits_two = lb.compute_availability(available_currents_two, now)
 
+    # Conservative mode emits the measured deficit so the allocator cuts
     for phase in Phase:
         assert limits_one[phase] == 20
-        assert limits_two[phase] == 15
+        assert limits_two[phase] == -5
 
 
-def test_conservative_mode_never_goes_below_zero():
+def test_conservative_mode_emits_full_deficit():
     lb = OptimisedLoadBalancer(
         max_limits=dict.fromkeys(Phase, 25),
         overcurrent_mode=OvercurrentMode.CONSERVATIVE,
@@ -105,7 +130,7 @@ def test_conservative_mode_never_goes_below_zero():
 
     for phase in Phase:
         assert limits_one[phase] == 5
-        assert limits_two[phase] == 0
+        assert limits_two[phase] == -10
 
 
 def test_conservative_mode_allows_increases():
@@ -123,7 +148,7 @@ def test_conservative_mode_allows_increases():
 
     for phase in Phase:
         assert limits_one[phase] == 10
-        assert limits_two[phase] == 5
+        assert limits_two[phase] == -5
         assert limits_three[phase] == 15
 
 
@@ -170,5 +195,5 @@ def test_conservative_vs_optimised_mode_behavior():
     for phase in Phase:
         assert limits_conservative_one[phase] == 20
         assert limits_optimised_one[phase] == 20
-        assert limits_conservative_two[phase] == 17
-        assert limits_optimised_two[phase] == 20
+        assert limits_conservative_two[phase] == -3
+        assert limits_optimised_two[phase] == 0
